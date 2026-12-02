@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>ECHO BAT — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #05060f; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, sans-serif; }
+  #wrap { position: relative; width: min(100vw, 56.25vh); aspect-ratio: 9 / 16; }
+  canvas { width: 100%; height: 100%; display: block; background: #05060f; touch-action: none; }
+  #hint {
+    position: absolute; left: 0; right: 0; bottom: 18px; text-align: center;
+    color: #9fd8ff; font-size: 14px; letter-spacing: .12em; text-transform: uppercase;
+    opacity: .85; pointer-events: none; text-shadow: 0 1px 8px #000;
+  }
+  #over {
+    position: absolute; inset: 0; display: none; align-items: center; justify-content: center;
+    flex-direction: column; color: #fff; background: rgba(3, 4, 12, .72); text-align: center;
+  }
+  #over h1 { margin: 0 0 8px; font-size: 44px; letter-spacing: .06em; }
+  #over p { margin: 4px 0; color: #bcd; font-size: 17px; }
+  #over button {
+    margin-top: 18px; padding: 12px 26px; font-size: 17px; border: 0; border-radius: 999px;
+    background: #ffd166; color: #201400; font-weight: 700; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="540" height="960"></canvas>
+  <div id="hint">&#8592; &#8594; steer &nbsp;&middot;&nbsp; SPACE ping &nbsp;&middot;&nbsp; eat moths</div>
+  <div id="over">
+    <h1>ECHO BAT</h1>
+    <p id="finalScore"></p>
+    <p>Built by an AI agent from one prompt.</p>
+    <button id="again">Fly again</button>
+  </div>
+</div>
+<script type="module">
+import { W, H, BAT_Y, createGame, step, autopilot, segmentAt } from './game.js';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const params = new URLSearchParams(location.search);
+const demo = params.get('demo') === '1';
+const seed = parseInt(params.get('seed') || '20261202', 10);
+
+let game = createGame(seed);
+const keys = { left: false, right: false, ping: false };
+let last = performance.now();
+
+function draw(g) {
+  // Cave background: near-black with a faint depth gradient.
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#070818');
+  bg.addColorStop(1, '#0b1026');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Walls: lit while a ping reveals them, dim otherwise.
+  const lit = Math.min(1, 0.22 + g.pingReveal * 0.9);
+  ctx.fillStyle = `rgba(64, 78, 128, ${0.55 * lit + 0.25})`;
+  for (const s of g.segments) {
+    const y0 = s.y0, y1 = s.y1;
+    const half = s.gapWidth / 2;
+    ctx.beginPath();
+    ctx.moveTo(0, y0); ctx.lineTo(s.gapCenter - half, y0);
+    ctx.lineTo(s.gapCenter - half, y1); ctx.lineTo(0, y1); ctx.closePath(); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(W, y0); ctx.lineTo(s.gapCenter + half, y0);
+    ctx.lineTo(s.gapCenter + half, y1); ctx.lineTo(W, y1); ctx.closePath(); ctx.fill();
+  }
+
+  // Stalactites.
+  ctx.fillStyle = `rgba(96, 110, 160, ${0.5 * lit + 0.3})`;
+  for (const r of g.rocks) {
+    ctx.beginPath();
+    ctx.moveTo(r.x - r.w / 2, r.y - r.h / 2);
+    ctx.lineTo(r.x + r.w / 2, r.y - r.h / 2);
+    ctx.lineTo(r.x, r.y + r.h / 2);
+    ctx.closePath(); ctx.fill();
+  }
+
+  // Moths: always glowing, so the player can find them in the dark.
+  for (const m of g.moths) {
+    const glow = ctx.createRadialGradient(m.x, m.y, 0, m.x, m.y, 26);
+    glow.addColorStop(0, 'rgba(255, 209, 102, 0.85)');
+    glow.addColorStop(1, 'rgba(255, 209, 102, 0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(m.x, m.y, 26, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = '#ffe9a8';
+    ctx.beginPath(); ctx.arc(m.x, m.y, 5, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = 'rgba(255, 233, 168, 0.9)';
+    const w = Math.sin(m.phase * 2) * 7;
+    ctx.beginPath(); ctx.ellipse(m.x - 7, m.y - 3, 7, 3 + w, -0.5, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(m.x + 7, m.y - 3, 7, 3 - w, 0.5, 0, 6.2832); ctx.fill();
+  }
+
+  // Sonar rings.
+  for (const ring of g.rings) {
+    ctx.strokeStyle = `rgba(127, 219, 255, ${Math.max(0, ring.alpha)})`;
+    ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(ring.x, ring.y, ring.r, 0, 6.2832); ctx.stroke();
+  }
+
+  // The bat.
+  const b = g.bat;
+  const blink = g.invuln > 0 && Math.floor(g.time * 12) % 2 === 0;
+  if (!blink) {
+    ctx.save();
+    ctx.translate(b.x, b.y);
+    const flap = Math.sin(b.flap) * 0.55;
+    ctx.fillStyle = '#2b2d42';
+    ctx.beginPath(); // wings
+    ctx.moveTo(-4, 0);
+    ctx.quadraticCurveTo(-26, -14 - flap * 22, -40, -4 - flap * 26);
+    ctx.quadraticCurveTo(-24, 6, -4, 4);
+    ctx.moveTo(4, 0);
+    ctx.quadraticCurveTo(26, -14 - flap * 22, 40, -4 - flap * 26);
+    ctx.quadraticCurveTo(24, 6, 4, 4);
+    ctx.fill();
+    ctx.fillStyle = '#3d405b'; // body
+    ctx.beginPath(); ctx.ellipse(0, 0, 13, 17, 0, 0, 6.2832); ctx.fill();
+    ctx.fillStyle = '#3d405b'; // ears
+    ctx.beginPath(); ctx.moveTo(-8, -14); ctx.lineTo(-11, -26); ctx.lineTo(-3, -17); ctx.closePath(); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(8, -14); ctx.lineTo(11, -26); ctx.lineTo(3, -17); ctx.closePath(); ctx.fill();
+    ctx.fillStyle = '#ffd166'; // eyes
+    ctx.beginPath(); ctx.arc(-5, -4, 2.6, 0, 6.2832); ctx.fill();
+    ctx.beginPath(); ctx.arc(5, -4, 2.6, 0, 6.2832); ctx.fill();
+    ctx.restore();
+  }
+
+  // Score popups.
+  ctx.fillStyle = '#ffd166';
+  ctx.font = 'bold 22px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  for (const p of g.popups) {
+    ctx.globalAlpha = Math.max(0, Math.min(1, p.ttl));
+    ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+
+  // HUD: score, height, hearts, ping meter.
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+  ctx.font = 'bold 30px system-ui, sans-serif';
+  ctx.fillText('SCORE ' + g.score, 18, 46);
+  ctx.font = '20px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(159, 216, 255, 0.9)';
+  ctx.fillText(Math.floor(g.scroll / 10) + ' m up', 18, 76);
+  ctx.textAlign = 'right';
+  ctx.font = '26px system-ui, sans-serif';
+  ctx.fillText('♥'.repeat(g.hearts) + '♡'.repeat(3 - g.hearts), W - 18, 46);
+  // Ping meter.
+  const pw = 120, px = W - 18 - pw, py = 62;
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.18)';
+  ctx.fillRect(px, py, pw, 8);
+  ctx.fillStyle = g.pingCooldown <= 0 ? '#7fdbff' : '#5a6a8a';
+  ctx.fillRect(px, py, pw * (1 - g.pingCooldown / 1.6), 8);
+  ctx.fillStyle = 'rgba(159, 216, 255, 0.9)';
+  ctx.font = '13px system-ui, sans-serif';
+  ctx.fillText('PING', W - 18, py + 26);
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  const input = demo ? autopilot(game) : keys;
+  step(game, dt, input);
+  draw(snapshotView(game));
+  if (game.over) {
+    document.getElementById('finalScore').textContent =
+      'Score ' + game.score + ' · ' + Math.floor(game.scroll / 10) + ' m up · ' + game.mothsEaten + ' moths';
+    document.getElementById('over').style.display = 'flex';
+    return;
+  }
+  requestAnimationFrame(frame);
+}
+
+// The canvas draws from the live game object; snapshotView is a thin
+// adapter that adds the screen-space segment bounds the draw step uses.
+function snapshotView(g) {
+  const view = Object.assign({}, g);
+  view.segments = g.segments.map((s) => ({
+    y0: BAT_Y + g.scroll - (s.top + 90),
+    y1: BAT_Y + g.scroll - s.top,
+    gapCenter: s.gapCenter,
+    gapWidth: s.gapWidth,
+  }));
+  view.rocks = g.rocks.map((r) => ({
+    x: r.x, y: BAT_Y + g.scroll - r.y, w: r.w, h: r.h,
+  }));
+  view.moths = g.moths.filter((m) => !m.eaten).map((m) => ({
+    x: m.x + Math.sin(m.phase) * 14,
+    y: BAT_Y + g.scroll - m.y,
+    phase: m.phase,
+  }));
+  return view;
+}
+
+addEventListener('keydown', (e) => {
+  if (e.code === 'ArrowLeft' || e.code === 'KeyA') keys.left = true;
+  if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.right = true;
+  if (e.code === 'Space') { keys.ping = true; e.preventDefault(); }
+});
+addEventListener('keyup', (e) => {
+  if (e.code === 'ArrowLeft' || e.code === 'KeyA') keys.left = false;
+  if (e.code === 'ArrowRight' || e.code === 'KeyD') keys.right = false;
+  if (e.code === 'Space') keys.ping = false;
+});
+canvas.addEventListener('pointerdown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  const x = (e.clientX - r.left) / r.width * W;
+  keys.left = x < game.bat.x;
+  keys.right = x >= game.bat.x;
+});
+addEventListener('pointerup', () => { keys.left = false; keys.right = false; });
+canvas.addEventListener('dblclick', () => { keys.ping = true; setTimeout(() => { keys.ping = false; }, 120); });
+document.getElementById('again').addEventListener('click', () => {
+  game = createGame(seed);
+  document.getElementById('over').style.display = 'none';
+  last = performance.now();
+  requestAnimationFrame(frame);
+});
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
